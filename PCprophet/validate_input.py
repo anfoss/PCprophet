@@ -28,15 +28,19 @@ class InputTester:
             return
         if self.path is None:
             raise ValueError("Either `infile` or a valid `path` must be provided.")
-        # sensible default separator from extension
-        sep = "\t" if str(self.path).lower().endswith((".tsv", ".txt")) else ","
+        # the pipeline reads every input as tab separated: validate it the same way,
+        # otherwise a comma separated file passes here and fails later
         # treat common textual NA markers as NA
         self.infile = pd.read_csv(
             self.path,
-            sep=sep,
+            sep="\t",
             na_values=["NA", "NaN", ""],
             keep_default_na=True,
         )
+        if self.infile.shape[1] == 1 and "," in str(self.infile.columns[0]):
+            raise ValueError(
+                f"{self.path} looks comma separated; PCprophet input files must be tab separated"
+            )
 
     # ---------- Column checks ----------
     def test_missing_col(self, required_cols):
@@ -141,6 +145,11 @@ class InputTester:
                 # fallback: simple PPI edges
                 required_ppi = ["protein1", "protein2"]
                 self.test_all(required_cols=required_ppi, also_empty_cols=required_ppi)
+
+        elif self.filetype == "pep":
+            # peptide level input (-is_pep True); shared peptides list candidates with ';'
+            required = ["protein_id", "gene_name", "peptide_sequence"]
+            self.test_all(required_cols=required, also_empty_cols=required)
 
         elif self.filetype == "in":
             required = ["gene_name", "protein_id"]

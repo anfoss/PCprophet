@@ -15,7 +15,7 @@ from PCprophet import collapse as collapse
 from PCprophet import features_and_prediction as features_and_prediction
 from PCprophet import differential as differential
 from PCprophet import generate_complexes as generate_complexes
-# from PCprophet import process_peptides as process_peptides
+from PCprophet import process_peptides as process_peptides
 
 from PCprophet import validate_input as validate
 
@@ -124,6 +124,31 @@ def create_config():
         default='False',
     )
     parser.add_argument(
+        '-spc',
+        help='peptide mode: sibling peptide correlation cutoff (CCprofiler SibPepCorr)',
+        dest='spc_cutoff',
+        action='store',
+        default=0.2,
+        type=float,
+    )
+    parser.add_argument(
+        '-pf_score',
+        help='peptide mode: min proteoform score (within - between peptide correlation) '
+             'to split a protein into proteoforms; above 2 disables splitting',
+        dest='pf_score',
+        action='store',
+        default=0.5,
+        type=float,
+    )
+    parser.add_argument(
+        '-top_n',
+        help='peptide mode: number of most intense peptides summed into a protein profile',
+        dest='top_n',
+        action='store',
+        default=2,
+        type=int,
+    )
+    parser.add_argument(
         '-mode',
         help='complex or ppi mode',
         dest='mode',
@@ -154,7 +179,7 @@ def create_config():
         action='store',
         default=True,
     )
-    parser.add_argument('-v', dest='verbose', help='Verbose', action='store', default=1)
+    parser.add_argument('-v', dest='verbose', help='Verbose', action='store', default=1, type=int)
     parser.add_argument('-skip',
                         dest='skip',
                         help='Skip feature generation and complex prediction step',action='store',
@@ -189,12 +214,60 @@ def create_config():
         'is_ppi': args.is_ppi,
         'all_fract': args.all_fract,
         'merge': args.merge,
+        'spc_cutoff': args.spc_cutoff,
+        'top_n': args.top_n,
+        'pf_score': args.pf_score,
     }
     config['POSTPROCESS'] = {'fdr': args.fdr, 'collapse_mode': args.collapse}
     # create config ini file for backup
     with open('ProphetConfig.conf', 'w') as conf:
         config.write(conf)
     return config
+
+
+def check_options(config):
+    """
+    fail early (before preprocessing) on option combinations that cannot work
+    """
+    fr = config['PREPROCESS']['all_fract']
+    if fr != 'all' and not (fr.isdigit() and int(fr) > 1):
+        raise ValueError(f"-a must be 'all' or a number of fractions > 1, got {fr!r}")
+    if config['POSTPROCESS']['collapse_mode'] == 'CAL':
+        if not (os.path.isfile(config['GLOBAL']['cal']) and os.path.isfile(config['GLOBAL']['mw'])):
+            raise ValueError("collapse mode CAL needs both -cal and -mw_uniprot files")
+    if config['GLOBAL'].get('is_pep', 'False') == 'True':
+        if not -1 <= float(config['PREPROCESS'].get('spc_cutoff', 0.2)) <= 1:
+            raise ValueError("-spc must be a correlation between -1 and 1")
+        if int(config['PREPROCESS'].get('top_n', 2)) < 1:
+            raise ValueError("-top_n must be at least 1")
+        if float(config['PREPROCESS'].get('pf_score', 0.5)) <= 0:
+            raise ValueError("-pf_score must be > 0 (above 2 disables proteoform splitting)")
+
+
+def peptide_input(config):
+    """
+    -is_pep True: turn the peptide tables listed in -sid into protein tables
+    (sibling peptide correlation, process_peptides.py) and point the run at them.
+    With -skip True the protein tables from the previous run are reused.
+    """
+    if config['GLOBAL'].get('is_pep', 'False') != 'True':
+        return
+    out_dir = os.path.join(config['GLOBAL']['output'], 'protein_level')
+    new_sid = os.path.join(out_dir, 'sample_ids.txt')
+    if config['GLOBAL']['skip'] == 'False':
+        print('Processing peptide level data to protein level data')
+        for fl in pd.read_csv(config['GLOBAL']['sid'], sep='\t')['Sample']:
+            validate.InputTester(fl, 'pep').test_file()
+        new_sid = process_peptides.runner(
+            config['GLOBAL']['sid'],
+            out_dir=out_dir,
+            spc_cutoff=float(config['PREPROCESS'].get('spc_cutoff', 0.2)),
+            top_n=int(config['PREPROCESS'].get('top_n', 2)),
+            pf_score=float(config['PREPROCESS'].get('pf_score', 0.5)),
+        )
+    elif not os.path.isfile(new_sid):
+        raise ValueError(f"-skip True with -is_pep True needs the protein tables of a previous run in {out_dir}")
+    config['GLOBAL']['sid'] = new_sid
 
 
 def preprocessing(infile, config):
@@ -204,7 +277,8 @@ def preprocessing(infile, config):
         db=config['GLOBAL']['db'],
         is_ppi=config['PREPROCESS']['is_ppi'],
         hypothesis=config['PREPROCESS']['merge'],
-        mode=config['GLOBAL']['mode']
+        mode=config['GLOBAL']['mode'],
+        fr_nr=config['PREPROCESS']['all_fract'],
     )
     #  # sample specific folder
     tmp_folder = io.file2folder(infile, prefix=config['GLOBAL']['temp'])
@@ -224,8 +298,13 @@ def run_from_gui(config_dict):
     config = configparser.ConfigParser()
     for section, params in config_dict.items():
         config[section] = {k: str(v) for k, v in params.items()}
+    # the GUI has no mode selector yet; ppi mode is CLI-only
+    if 'mode' not in config['GLOBAL']:
+        config['GLOBAL']['mode'] = 'complex'
     validate.InputTester(config['GLOBAL']['db'], 'db').test_file()
     validate.InputTester(config['GLOBAL']['sid'], 'ids').test_file()
+    check_options(config)
+    peptide_input(config)
     files = pd.read_csv(config['GLOBAL']['sid'], sep='\t')
     files = [os.path.abspath(x) for x in files['Sample']]
 
@@ -265,13 +344,8 @@ def main():
 
     validate.InputTester(config['GLOBAL']['db'], 'db').test_file()
     validate.InputTester(config['GLOBAL']['sid'], 'ids').test_file()
-
-    # if config['GLOBAL']['is_pep']=='True' and config['GLOBAL']['skip'] == 'False':
-    #     print('Processing peptide level data to protein level data')
-    #     process_peptides.runner(config['GLOBAL']['sid'])
-    #     # override sid to new one
-    #     config['GLOBAL']['sid'] = "protein_level_sample_ids.tsv"
-
+    check_options(config)
+    peptide_input(config)
 
     files = pd.read_csv(config['GLOBAL']['sid'], sep='\t')
     files = [os.path.abspath(x) for x in files['Sample']]

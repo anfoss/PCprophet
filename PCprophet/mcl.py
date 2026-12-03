@@ -1,12 +1,6 @@
 import numpy as np
-from scipy.sparse import isspmatrix, dok_matrix, csc_matrix, csr_matrix
+from scipy.sparse import isspmatrix, dok_matrix, csr_matrix
 import sklearn.preprocessing
-from fractions import Fraction
-from itertools import permutations
-from scipy.sparse import isspmatrix, dok_matrix, find
-import sys
-import networkx as nx
-from matplotlib.pylab import show, cm, axis
 
 
 def sparse_allclose(a, b, rtol=1e-5, atol=1e-8):
@@ -218,25 +212,6 @@ def is_undirected(matrix):
         return sparse_allclose(matrix, matrix.transpose())
 
     return np.allclose(matrix, matrix.T)
-
-
-def convert_to_adjacency_matrix(matrix):
-    """
-    Converts transition matrix into adjacency matrix
-    :param matrix: The matrix to be converted
-    :returns: adjacency matrix
-    """
-    for i in range(matrix.shape[0]):
-
-        if isspmatrix(matrix):
-            col = find(matrix[:, i])[2]
-        else:
-            col = matrix[:, i].T.tolist()[0]
-
-        coeff = max(Fraction(c).limit_denominator().denominator for c in col)
-        matrix[:, i] *= coeff
-
-    return matrix
 
 
 def modularity(matrix, clusters, undirected=True):

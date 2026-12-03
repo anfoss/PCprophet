@@ -178,3 +178,5 @@ PCprophet/process_peptides_single.py
 gui.py
 .vscode/
 ppi_db_pairs.txt
+# databases generated from -db (named after a hash of the input file)
+ppi_db_*.txt

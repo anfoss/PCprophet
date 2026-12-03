@@ -15,7 +15,6 @@ import statistics as stat
 import itertools
 import joblib
 import multiprocessing
-import itertools
 import pickle
 from datetime import datetime
 
@@ -285,7 +284,8 @@ class ComplexProfile(object):
         width = []
         for prot in self.members:
             peak = int(self.pks_ali[prot.get_acc()])
-            prot_peak = prot.get_inte()[(peak - q) : (peak + q)]
+            # clip at 0: a negative start would slice from the end of the array
+            prot_peak = prot.get_inte()[max(peak - q, 0) : (peak + q)]
             prot_fwhm = fwhm(list(prot_peak))
             width.append(prot_fwhm)
         self.width = np.mean(width)
@@ -424,10 +424,12 @@ def alligner(aoa):
 
 def convert_to_complex_profile(subdf):
     tmp = ComplexProfile(subdf['complex_id'].iloc[0])
+    # only the fraction columns are intensities; 'completeness' is annotation
+    # and would otherwise be prepended to every profile (73 points, shifted by 1)
+    meta_cols = ['complex_id', 'subunits_gene_name', 'protein_id', 'completeness']
+    v_cols = [col for col in subdf.columns if col not in meta_cols]
     for _, row in subdf.iterrows():
         acc = row[['subunits_gene_name', 'protein_id']]
-        # for duplicates but not really needed
-        v_cols = [col for col in subdf.columns if col not in ['complex_id', 'subunits_gene_name', 'protein_id']]
         intensities = row[v_cols].tolist()
         ## NOTE this is important, needs to be GN otherwise no match in GAF and OBO
         protein = ProteinProfile(acc.iloc[0], intensities)

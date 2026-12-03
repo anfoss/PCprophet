@@ -1,9 +1,10 @@
 import re
 import itertools
 import networkx as nx
-import itertools 
 import numpy as np
 from collections import defaultdict
+
+from PCprophet.io_ import base_gene
 
 
 def s_values(G, term):
@@ -55,7 +56,8 @@ def parse_go(gn, gaf, go_type):
     Retrieve GO terms for a gene name from the pickled nested dictionary.
     """
     try:
-        return gaf[gn][go_type]
+        # proteoforms (CDK8_PF1) share the GO terms of their gene
+        return gaf[base_gene(gn)][go_type]
     except KeyError:
         return ["NA"]
 

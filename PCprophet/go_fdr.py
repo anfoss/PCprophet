@@ -3,8 +3,9 @@ import numpy as np
 import pandas as pd
 import networkx as nx
 import itertools
-from collections import namedtuple
 from sklearn.mixture import GaussianMixture
+
+from PCprophet.io_ import base_gene
 
 
 def db2ppi(list_sep):
@@ -12,9 +13,10 @@ def db2ppi(list_sep):
     Read db complexes and convert to PPI graph for faster querying.
     """
     ppi_db = nx.Graph()
+    # proteoform labels are dropped: CDK8_PF1-MED12 supports CDK8-MED12
     for members in list_sep:
         for pairs in itertools.combinations(members.split("#"), 2):
-            ppi_db.add_edge(str.upper(pairs[0]), str.upper(pairs[1]))
+            ppi_db.add_edge(base_gene(pairs[0]).upper(), base_gene(pairs[1]).upper())
     ppi_db.remove_edges_from(nx.selfloop_edges(ppi_db))
     return ppi_db
 
@@ -24,7 +26,7 @@ def overlap_net(ppi_network, mb, over=0.5):
     Calculates overlap between a PPI network and a complex (list of proteins).
     Returns True if >=over fraction of pairs are present in network.
     """
-    mb = [m.upper() for m in re.split(r"#", mb)]
+    mb = [base_gene(m).upper() for m in re.split(r"#", mb)]
     if len(mb) < 2:
         return True
     match, nomatch = 0, 0
@@ -67,11 +69,15 @@ def split_posterior(X):
         return d1, d0
 
 
-def fdr_from_pep(tp, fp, target_fdr=0.5):
+def fdr_from_pep(tp, fp, points=None, target_fdr=0.5):
     """
     Estimate FDR from TP and FP distributions.
     FDR(p) = #FP >= p / (#FP >= p + #TP >= p)
+    returns the FDR at each of `points` (default: fp) and the score cutoff
+    reaching target_fdr (inf if no score reaches it).
     """
+    if points is None:
+        points = fp
     if tp.size == 0 and fp.size == 0:
         return np.array([]), 0
 
@@ -83,11 +89,13 @@ def fdr_from_pep(tp, fp, target_fdr=0.5):
     # enforce monotonicity from high score to low score
     fdr_curve = np.minimum.accumulate(fdr_curve[::-1])[::-1]
 
-    threshold_to_fdr = dict(zip(thresholds, fdr_curve))
-    fdr = np.array([threshold_to_fdr[x] for x in fp])
+    # FDR at score s is the FDR at the smallest threshold >= s
+    asc_thr, asc_fdr = thresholds[::-1], fdr_curve[::-1]
+    idx = np.clip(np.searchsorted(asc_thr, points, side='left'), 0, asc_thr.size - 1)
+    fdr = asc_fdr[idx]
 
     below = thresholds[fdr_curve <= target_fdr]
-    cutoff = below[-1] if below.size else thresholds[-1]
+    cutoff = below[-1] if below.size else np.inf
     return fdr, cutoff
 
 
@@ -108,8 +116,14 @@ def assign_fdr_to_complexes(complexes, db, target_fdr):
 
 
     # cumulative TP/FP counts
-    complexes["tp_cum"] = complexes["in_db"].cumsum()
-    complexes["fp_cum"] = (~complexes["in_db"]).cumsum()
+    in_db = complexes["in_db"].astype(bool)
+    complexes["tp_cum"] = in_db.cumsum()
+    complexes["fp_cum"] = (~in_db).cumsum()
+    # tied scores are one threshold: give every member of a tie the counts at the
+    # end of its group, so the FDR does not depend on row order within the tie
+    complexes[["tp_cum", "fp_cum"]] = complexes.groupby("TOTS", sort=False)[
+        ["tp_cum", "fp_cum"]
+    ].transform("max")
 
     # raw cumulative FDR
     complexes["fdr_raw"] = complexes["fp_cum"] / (complexes["tp_cum"] + complexes["fp_cum"])
@@ -161,60 +175,45 @@ def fdr_from_GO(cmplx_comb, target_fdr, fdrfile):
       - FDR curve dataframe
       - complexes dataframe with per-complex FDR
     """
-    def _with_stub_cols(df, fdr_value=0.0):
-        df = df.copy()
-        # ensure helper columns and fdr exist
-        for col in ["tp_cum", "fp_cum", "fdr_raw"]:
-            if col not in df.columns:
-                df[col] = 0
-        if "fdr" not in df.columns:
-            df["fdr"] = fdr_value
-        else:
-            df["fdr"] = df["fdr"].fillna(fdr_value)
-        return df
-    
-    
     pos = cmplx_comb[cmplx_comb["is_complex"] == "Yes"]
     hypo = pos[(pos["reported"] != 1) & (pos["TOTS"] > 0)]
     db_use = eval_complexes(cmplx_comb)
     if target_fdr > 0 and not hypo.empty:
-        if db_use.empty or np.all(hypo["TOTS"] == 0):
+        # FDR is estimated on the scored positive hypotheses only. Reported
+        # complexes are in the reference network by construction and would be
+        # counted as true positives, making the FDR look lower than it is.
+        if db_use.empty:
             print("Not enough reported complexes for FDR estimation, using GMM model")
             go_hypo = hypo["TOTS"].values
-            if go_hypo.shape[0] > 0 and np.unique(go_hypo).shape[0] > 1:
-                predicted = calc_pdf(go_hypo)
-                tp, fp = split_posterior(predicted)
-                fdr_values, cutoff = fdr_from_pep(tp=tp, fp=fp, target_fdr=target_fdr)
-
-                # build output dataframe
-                df_out = pd.DataFrame({
-                    "score": fp,
-                    "fdr": fdr_values,
-                    "tp": [np.nan] * len(fp),
-                    "fp": [np.nan] * len(fp)
-                })
-                df_out.to_csv(fdrfile, sep="\t", index=False)
-                go_cutoff = cutoff
-            else:
+            if np.unique(go_hypo).shape[0] < 2:
                 print("GO term mapping failed. No FDR control performed.")
+                cmplx_comb["fdr"] = 0
                 return filter_hypo(cmplx_comb, 0), pd.DataFrame(), cmplx_comb
+            predicted = calc_pdf(go_hypo)
+            tp, fp = split_posterior(predicted)
+            # fdr evaluated at every hypothesis' own GO score
+            hypo_fdr, go_cutoff = fdr_from_pep(
+                tp=tp, fp=fp, points=go_hypo, target_fdr=target_fdr
+            )
+            hypo_fdr = pd.Series(hypo_fdr, index=hypo.index)
         else:
             # use cumulative FDR assignment
             ppi_db = db2ppi(db_use["members"])
-            complexes_with_fdr, selected = assign_fdr_to_complexes(
-                cmplx_comb, ppi_db, target_fdr=target_fdr
+            hypo_with_fdr, selected = assign_fdr_to_complexes(
+                hypo.copy(), ppi_db, target_fdr=target_fdr
             )
+            hypo_fdr = hypo_with_fdr["fdr"]
+            # no hypothesis reaches the target FDR: none should be kept
+            go_cutoff = selected["TOTS"].min() if not selected.empty else np.inf
 
-            df_out = complexes_with_fdr[["TOTS", "fdr"]].drop_duplicates().sort_values("TOTS", ascending=False)
-            df_out.rename(columns={"TOTS": "score"}, inplace=True)
-            df_out.to_csv(fdrfile, sep="\t", index=False)
+        df_out = pd.DataFrame({"score": hypo.loc[hypo_fdr.index, "TOTS"], "fdr": hypo_fdr})
+        df_out = df_out.drop_duplicates().sort_values("score", ascending=False)
+        df_out.to_csv(fdrfile, sep="\t", index=False)
 
-            go_cutoff = selected["TOTS"].min() if not selected.empty else 0
-
-        # filter complexes by cutoff
-        complexes_with_fdr = complexes_with_fdr.drop(
-            columns=["tp_cum", "fp_cum", "fdr_raw"], errors="ignore"
-        )
+        # per-complex fdr: set for scored hypotheses, NaN (later 0) otherwise
+        complexes_with_fdr = cmplx_comb.copy()
+        complexes_with_fdr["fdr"] = np.nan
+        complexes_with_fdr.loc[hypo_fdr.index, "fdr"] = hypo_fdr.values
 
         filtered = filter_hypo(cmplx_comb, go_cutoff)
         return filtered, df_out, complexes_with_fdr

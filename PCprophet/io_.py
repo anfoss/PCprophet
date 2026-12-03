@@ -30,6 +30,16 @@ def dump_file(filename, things):
         outfile.write("%s\n" % things)
 
 
+# proteoform label added by process_peptides (CDK8_pf1); case-insensitive
+# because generate_complexes uppercases gene names (CDK8_PF1)
+PF_SUFFIX = re.compile(r"_pf\d+$", re.IGNORECASE)
+
+
+def base_gene(name):
+    """gene name without the proteoform label: CDK8_PF2 -> CDK8"""
+    return PF_SUFFIX.sub("", str(name))
+
+
 # used in generate_complexes.py
 def file2folder(file_, prefix="./tmp/"):
     # we are already stripping the extension

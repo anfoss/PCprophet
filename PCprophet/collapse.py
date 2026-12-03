@@ -92,6 +92,7 @@ class ProphetExperiment(object):
         nm,
         mw=None,
         cal=None,
+        fr=72,
     ):
         super(ProphetExperiment, self).__init__()
         self.feature = pd.read_csv(feature, sep="\t")
@@ -106,6 +107,8 @@ class ProphetExperiment(object):
         self.condition = nm
         self.mw = mw
         self.cal = cal
+        # real number of fractions, to map 72-point peak positions to fractions
+        self.fr = fr
         self.fdr = None
         self.complex_c = None
         self.peaks_c = None
@@ -208,15 +211,15 @@ class ProphetExperiment(object):
         db_pos = db_pos[db_pos["is_complex"] == "Yes"]
         #  calc mean per complex
         # try with highest completness
-        db_pos = db_pos[db_pos["completeness"] > 0.5]
+        db_pos = db_pos[db_pos["completeness"] > 0.5].copy()
         peaks2cmplx = self.peaks.groupby("complex_id")['selected_peak'].median().round()
-        if peaks2cmplx.empty:
-            print("No peaks found for database positive complexes. eCAL collapsing cannot be performed.")
-            return {}, pd.Series()
         db_pos["subunits"] = db_pos["members"].apply(lambda x: len(x.split("#")))
         db_pos["subunits"] = np.ceil(db_pos["subunits"] / db_pos["completeness"]).astype(int)
         cm = db_pos.merge(peaks2cmplx, left_on="complex_id", right_index=True, how="inner")
-        y, x = cm["subunits"].values, cm["selected_peak"].values
+        # a line needs at least 2 points; return the same type (dict) as below
+        if cm.shape[0] < 2:
+            print("Not enough database positive complexes with peaks. eCAL collapsing cannot be performed.")
+            return {}
         x = cm["selected_peak"].to_numpy(dtype=float)
         y = cm["subunits"].to_numpy(dtype=float)
 
@@ -322,22 +325,30 @@ class ProphetExperiment(object):
         totest["mw_da"] = totest["members"].apply(calc_mw, mw=self.mw)
         totest["mw_kda"] = totest["mw_da"] / 1000
         theor = self.peaks[self.peaks["complex_id"].isin(totest.index)]
-        theor = theor.groupby(["complex_id"])['selected_peak'].median().to_frame()
-        theor['selected_peak'] = theor['selected_peak'].astype(int)
-        theor.replace(self.cal, inplace=True)
-        diff = (totest["mw_kda"] - theor["selected_peak"]).abs()
+        theor = theor.groupby(["complex_id"])['selected_peak'].median()
+        # selected_peak is a position on the 72-point resampled profile while the
+        # calibration is keyed by real fraction number (same rescaling as the report)
+        theor = (theor * self.fr / 72).round().map(self.cal)
+        diff = (totest["mw_kda"] - theor).abs()
+        # nothing comparable: keep the group instead of dropping all of it
+        if diff.isnull().all():
+            return totest.index
         return diff.idxmin()
     
     def collapse_ecal(self, totest, ecal_sub):
         """
         select complex with minimum error to the expected number of subunits
         """
+        if not ecal_sub:
+            return totest.index
         totest["subunits"] = totest["members"].apply(lambda x: len(x.split("#")))
         theor = self.peaks[self.peaks["complex_id"].isin(totest.index)]
-        theor = theor.groupby(["complex_id"])['selected_peak'].median().to_frame()
-        theor['selected_peak'] = theor['selected_peak'].astype(int)
-        theor.replace(ecal_sub, inplace=True)
-        diff = (totest["subunits"] - theor["selected_peak"]).abs()
+        theor = theor.groupby(["complex_id"])['selected_peak'].median().round()
+        # map, not replace: an unmapped peak index must not be compared to a subunit count
+        theor = theor.map(ecal_sub)
+        diff = (totest["subunits"] - theor).abs()
+        if diff.isnull().all():
+            return totest.index
         return diff.idxmin()
     
     
@@ -352,7 +363,10 @@ class ProphetExperiment(object):
             fdrfile=fdrfile
         )
         self.fdr = fdr_curve
-        self.complex_c = cmplx_with_fdr
+        # keep only what passed the GO score cutoff (hyp), with its fdr annotation
+        self.complex_c = cmplx_with_fdr[cmplx_with_fdr.index.isin(hyp.index)].copy()
+        if 'fdr' not in self.complex_c.columns:
+            self.complex_c['fdr'] = 0
         self.complex_c.fillna({'fdr': 0}, inplace=True)
 
     def add_single_prot(self, cols):
@@ -421,12 +435,15 @@ class MultiExperiment(object):
             None
         """
         # TODO needs to save somewhere a dict of complex_ids to new complex ids name
-        allhypo = pd.concat([exp.get_hypo() for exp in self.allexps], ignore_index=True)
+        # keep the index here: it holds the per-sample hypothesis id (hypo_<uuid>)
+        # that common_hypo needs to rename peaks; ignore_index would replace it with 0..N
+        allhypo = pd.concat([exp.get_hypo() for exp in self.allexps])
         if allhypo.empty:
             self.all_hypo = pd.DataFrame()
             return
         # this is only for later splitting to make sure there is no other $
         names = [f"{idx}${cond_rep}" for idx, cond_rep in zip(allhypo.index, allhypo["cond_rep"])]
+        allhypo = allhypo.reset_index(drop=True)
         allhypo["nm"] = names
         member_lists = allhypo["members"].astype(str).str.split("#")
         # Fast path for PPI mode (pairwise only): skip heavy graph construction.
@@ -584,10 +601,10 @@ class MultiExperiment(object):
         self.complex_c_all.drop(columns=["member_set"], inplace=True)
         
 
-def calc_calibration(calpath):
+def calc_calibration(calpath, outfile='cal_predicted.txt'):
     """
     calculate the calibration curve from a file with fraction and
-    return a dict fract
+    return a dict fract. The predicted curve is written to outfile.
     """
     import matplotlib.pyplot as plt
     
@@ -604,7 +621,7 @@ def calc_calibration(calpath):
     # Kda
     calcfr = lambda x: (10**(coef*x + inter)) / 1000
     cal_d = pd.DataFrame({'fraction': xnew, 'molecular_weight_kda': [calcfr(x) for x in xnew]})
-    cal_d.to_csv('cal_predicted.txt', sep='\t', index=False)
+    cal_d.to_csv(outfile, sep='\t', index=False)
     
     # plt.figure(figsize=(6,5))
 
@@ -639,15 +656,20 @@ def runner(tmp_, ids, cal, mw, fdr, collapse_mode, mrg, pipeline_mode="complex")
     # molecular weight
     exp_info = pd.read_csv(ids, sep="\t", index_col=0)
     exp_info['cond_rep'] = exp_info['cond'] + "_" + exp_info['repl'].astype(str)
-    exp_info = dict(zip(exp_info.index, exp_info['cond_rep']))
     strip = lambda x: os.path.splitext(os.path.basename(x))[0]
+    # real number of fractions per sample (sample_ids 'fr' column)
+    nfr = {strip(k): float(v) for k, v in zip(exp_info.index, exp_info['fr'])}
+    exp_info = dict(zip(exp_info.index, exp_info['cond_rep']))
     exp_info = {strip(k): v for k, v in exp_info.items()}
-    wrout = []
-    try:
-        if os.path.isfile(cal):
-            cal = calc_calibration(cal)
-    except TypeError as e:
-        pass
+    # the report reads this file: write it only for this run's calibration and
+    # remove one left by an earlier run, so old MWs are never reported
+    cal_out = os.path.join(tmp_, "cal_predicted.txt")
+    if isinstance(cal, str) and os.path.isfile(cal):
+        cal = calc_calibration(cal, outfile=cal_out)
+    elif os.path.isfile(cal_out):
+        os.remove(cal_out)
+    if collapse_mode == "CAL" and (not isinstance(cal, dict) or mw == "None"):
+        raise ValueError("collapse mode CAL needs both -cal and -mw_uniprot")
     allexps = MultiExperiment(mode=pipeline_mode)
     for smpl in dir_:
         base = os.path.basename(os.path.normpath(smpl))
@@ -671,6 +693,7 @@ def runner(tmp_, ids, cal, mw, fdr, collapse_mode, mrg, pipeline_mode="complex")
             base=smpl,
             nm=exp_info[base],
             cal=cal,
+            fr=nfr[base],
         )
         if mw != "None":
             mw_df = pd.read_csv(mw, sep="\t")

@@ -41,6 +41,52 @@ semicolumn. Replace it with another separator (like . or _ ) because ; defines
 complex subunits as well so number of subunits per complex gets inflated due to
 the mixup between protein group components and protein complex subunits
 
+### Peptide level input (`-is_pep True`)
+
+Each sample file is one row per peptide (precursors of the same sequence are
+summed) with `protein_id`, `gene_name`, `peptide_sequence`, then the fractions
+in order. Here protein groups *should* keep the `;`: a shared peptide lists all
+candidate proteins in `protein_id` and the matching gene names, same order, in
+`gene_name`.
+
+Protein profiles are built with the sibling peptide correlation (SibPepCorr)
+concept of CCprofiler:
+
+1. **Proteoforms** (COPF-like): the peptides of a protein with at least 4
+   proteotypic peptides are clustered into two groups by correlation. If both
+   groups have at least 2 peptides and their within-group minus between-group
+   correlation reaches `-pf_score`, the protein is split into `<id>_pf1` /
+   `<id>_pf2` (gene `<gene>_pf1` / `<gene>_pf2`, `pf1` = most intense). This
+   happens before the SibPepCorr filter, so a minority peptide population is
+   kept as its own proteoform instead of being removed as noise.
+2. SibPepCorr of a proteotypic peptide = mean correlation with the other
+   peptides of its protein (or proteoform), averaged over the samples. Peptides
+   below `-spc` are removed; single-peptide proteins cannot be checked and are
+   removed too.
+3. A shared peptide is scored the same way against each candidate protein or
+   proteoform and assigned to the best co-eluting one (if it reaches `-spc`),
+   so protein groups are rebuilt from co-elution. If no candidate has
+   proteotypic peptides left, the peptides of that group stay together as one
+   entity (`P1|P2`).
+4. Each profile is the sum of its `-top_n` most intense peptides (total
+   intensity over all samples), so every sample uses the same peptides.
+
+**Known complexes with proteoforms.** `_pf<n>` is ignored when matching the
+database, computing completeness, GO scores and the FDR reference, so
+`CDK8_pf2` still matches the subunit `CDK8`. No proteoform is chosen up front:
+a reported complex with a split subunit is tested once per proteoform, as
+`<complex_id>@CDK8_PF1` and `<complex_id>@CDK8_PF2` (all combinations if more
+than one subunit is split, at most 16). Each version is scored like any other
+complex; in `complex_report.csv`, `base_complex_id` and `proteoform_variant`
+identify the version and `best_variant` marks the highest scoring one per
+complex, condition and replicate. Positive versions are all kept: two
+proteoforms can sit in different assemblies.
+
+Protein tables, the matching `sample_ids.txt`, `peptide_report.txt` (score and
+fate of every peptide) and `proteoforms.txt` (proteins split into proteoforms)
+are written to `<output>/protein_level/` and the rest of the pipeline runs on
+them. With `-skip True` they are reused.
+
 ---
 
 ## Parameter Overview
@@ -79,6 +125,10 @@ python3 main.py --help
 | `-is_ppi`  | Use PPI network instead of complex DB              | False   |
 | `-a`       | Use all or subset of fractions                     | all     |
 | `-use`     | Hypothesis generation (`all` or `reference`)       | all     |
+| `-is_pep`  | Input files are peptide level (see below)          | False   |
+| `-spc`     | Peptide mode: sibling peptide correlation cutoff   | 0.2     |
+| `-top_n`   | Peptide mode: peptides summed per protein          | 2       |
+| `-pf_score`| Peptide mode: proteoform split score (>2 = off)    | 0.5     |
 
 #### Post-processing
 

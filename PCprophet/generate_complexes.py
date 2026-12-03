@@ -1,6 +1,7 @@
 import sys
 import os
 import re
+import hashlib
 import networkx as nx
 import pandas as pd
 import numpy as np
@@ -10,7 +11,7 @@ import uuid
 import scipy.ndimage as image
 import scipy.signal as signal_processing
 from datetime import datetime
-from itertools import combinations
+from itertools import combinations, product
 
 import PCprophet.io_ as io
 import PCprophet.mcl as mc
@@ -62,13 +63,15 @@ def center_row(arr, fr_nr="all", smooth=True, stretch=(True, 72), resc=True):
     """
     Apply normalization and transformation to a single array (row) of a DataFrame.
     """
-    key = arr
-    if fr_nr != "all":
-        key = key[0:(fr_nr)]
+    # copy so imputation does not write back into the caller's matrix
+    key = np.array(arr, dtype=float)
+    if str(fr_nr) != "all":
+        key = key[0:int(fr_nr)]
     if len([x for x in key if x > 0]) < 2:
         return np.nan
     if smooth:
-        key = image.filters.gaussian_filter1d(arr, sigma=1, order=0)
+        # smooth the (possibly truncated) key, not the full input row
+        key = image.gaussian_filter1d(key, sigma=1, order=0)
     key = impute_namean(key)
     if stretch[0]:
         key = resample(key, len(key), output_fr=stretch[1])
@@ -98,15 +101,26 @@ def rec_mcl(path, out_path=None):
     #matrix is CSR format
     #https://networkx.org/documentation/stable/reference/generated/networkx.convert_matrix.to_scipy_sparse_array.html
     # TODO add weights
-    result = mc.run_mcl(matrix)
-    clusters = mc.get_clusters(result)
-    # optimize and re_run
-    opt = mc.run_mcl(matrix, inflation=optimize_mcl(matrix, result, clusters))
+    opt = mc.run_mcl(matrix, inflation=optimize_mcl(matrix))
     clusters = mc.get_clusters(opt)
     idx_to_gn = dict(enumerate(nodelist))
     df = complex_from_clusters(idx_to_gn, clusters)
     out_path = out_path or io.resource_path("ppi_db.txt")
     df.to_csv(out_path, sep='\t', index=False)
+
+
+def generated_db_path(db, kind):
+    """
+    Path of a database generated from `db` (kind: 'pairs', 'flat' or 'mcl').
+    The name carries a hash of db's content, so a different or edited -db never
+    reuses a database generated from another input.
+    """
+    digest = hashlib.md5()
+    with open(db, 'rb') as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b''):
+            digest.update(chunk)
+    stem = os.path.splitext(os.path.basename(db))[0]
+    return io.resource_path(f"ppi_db_{kind}_{stem}_{digest.hexdigest()[:12]}.txt")
 
 
 def ppi_edges_to_complexes(df):
@@ -173,13 +187,73 @@ def flatten_mapped_complexes_to_pairs(df):
     return pd.DataFrame(pair_records, columns=['complex_id', 'subunits_gene_name', 'protein_id'] + value_cols)
 
 
-def optimize_mcl(matrix, results, clusters):
+def proteoform_combinations(options, vals, max_variants):
+    """
+    options: one frame per subunit, one row per measured (proteo)form.
+    Returns lists of row labels (one per subunit): every combination, or when
+    there are more than max_variants, the combination whose forms correlate
+    best with the rest of the complex plus each single swap of it.
+    """
+    n = int(np.prod([len(o) for o in options]))
+    if n <= max_variants:
+        return [list(c) for c in product(*[list(o.index) for o in options])]
+    fixed = [o for o in options if len(o) == 1]
+    ref = pd.concat(fixed if fixed else options)[vals].astype(float).mean(axis=0).to_numpy()
+
+    def corr_ref(i, o):
+        with np.errstate(invalid='ignore', divide='ignore'):
+            c = np.corrcoef(o.loc[i, vals].astype(float).to_numpy(), ref)[0, 1]
+        return c if np.isfinite(c) else -1.0
+
+    best = [max(o.index, key=lambda i, o=o: corr_ref(i, o)) for o in options]
+    combos = [best]
+    for k, o in enumerate(options):
+        combos += [best[:k] + [i] + best[k + 1:] for i in o.index if i != best[k]]
+    return combos[:max_variants]
+
+
+def expand_proteoform_variants(df, max_variants=16):
+    """
+    A database subunit measured as several proteoforms (CDK8_PF1, CDK8_PF2)
+    maps all of them to the reported complex. Rather than choosing one up front,
+    every proteoform is tested: the complex is expanded into one version per
+    combination (one form per subunit), named <complex_id>@<forms used>, and
+    each version is scored like any other complex. The report then flags the
+    best scoring version (differential.create_complex_report).
+    """
+    if df.empty:
+        return df
+    gbase = df['subunits_gene_name'].map(io.base_gene)
+    # no proteoform labels: nothing to expand
+    if (gbase == df['subunits_gene_name']).all():
+        return df
+    meta = ['complex_id', 'subunits_gene_name', 'protein_id', 'completeness']
+    vals = [c for c in df.columns if c not in meta]
+    out = []
+    for cid, grp in df.groupby('complex_id', sort=False):
+        options = [sub for _, sub in grp.groupby(gbase.loc[grp.index], sort=True)]
+        if all(len(o) == 1 for o in options):
+            out.append(grp)
+            continue
+        for combo in proteoform_combinations(options, vals, max_variants):
+            version = grp.loc[combo].copy()
+            used = [grp.at[i, 'subunits_gene_name'] for o, i in zip(options, combo) if len(o) > 1]
+            version['complex_id'] = f"{cid}@{'+'.join(used)}"
+            out.append(version)
+    return pd.concat(out, ignore_index=True)
+
+
+def optimize_mcl(matrix):
+    """
+    return the inflation whose clusters give the highest modularity.
+    modularity is scored on the input graph, not on the MCL output matrix.
+    """
     newmax = 0
     infl = 0
     for inflation in [i / 10 for i in range(15, 26)]:
         result = mc.run_mcl(matrix, inflation=inflation)
         clusters = mc.get_clusters(result)
-        qscore = mc.modularity(matrix=result, clusters=clusters)
+        qscore = mc.modularity(matrix=matrix, clusters=clusters)
         if qscore > newmax:
             infl = inflation
             newmax = qscore
@@ -238,7 +312,10 @@ def split_peaks(prot_arr, skp=0, width=4):
         name.append([f"{x}_{idx}" for x in prot_arr.name])
         cleaned.append(fill_zeroes(prot_arr.values, pk, left_bases[idx], right_bases[idx]))
 
-    
+    # every peak was at the edges: keep the full profile instead of an empty frame
+    if not cleaned:
+        return pd.DataFrame([prot_arr], index=[prot_arr.name], columns=prot_arr.index)
+
     df =  pd.DataFrame(cleaned, columns=prot_arr.index)
     df[['protein_id', 'gene_name']] = name
     return df.set_index(['protein_id', 'gene_name'], drop=True)
@@ -273,11 +350,17 @@ def fill_zeroes(prot, pk, left_base, right_base):
 
 
 def collapse_prot(pr_df, max_size=20):
-    peaks_df = [split_peaks(row, row.name) for _, row in pr_df.iterrows()]
-    peaks_df = pd.concat(peaks_df)     
+    split, orig = [], {}
+    for _, row in pr_df.iterrows():
+        peaks = split_peaks(row)
+        # split peaks are renamed <id>_<n>; remember the protein they came from
+        for key in peaks.index:
+            orig[key] = row.name
+        split.append(peaks)
+    peaks_df = pd.concat(split)
     hypo = decondense(peaks_df, list(peaks_df.index))
-    hypo['protein_id'] = [x[0] for x in hypo['members']]
-    hypo['gene_name'] = [x[1] for x in hypo['members']]
+    hypo['protein_id'] = [orig[x][0] for x in hypo['members']]
+    hypo['gene_name'] = [orig[x][1] for x in hypo['members']]
     hypo.drop(columns=['members'], inplace=True)
     subunits = hypo['complex_id'].value_counts()
     hypo = hypo[hypo['complex_id'].isin(subunits[subunits <= max_size].index)]
@@ -307,8 +390,11 @@ def dedup_complexes(df, max_size=30, min_size=2):
     member_to_cids = {}
     for cid, prot_tuple in members.items():
         member_to_cids.setdefault(prot_tuple, []).append(cid)
+    # reported ids go first so a reported complex identical to a hypothesis
+    # keeps a non 'hypo' id (downstream 'reported' is decided by the prefix)
+    report_first = lambda c: (str(c).startswith('hypo'), str(c))
     canonical_map = {
-        cid: ','.join(sorted(member_to_cids[prot_tuple]))
+        cid: ','.join(sorted(member_to_cids[prot_tuple], key=report_first))
         for prot_tuple, cid_list in member_to_cids.items()
         for cid in cid_list
     }
@@ -321,10 +407,11 @@ def dedup_complexes(df, max_size=30, min_size=2):
 
 
 
-def runner(infile, db, is_ppi, hypothesis, mode):
+def runner(infile, db, is_ppi, hypothesis, mode, fr_nr="all"):
     """
     Generate annotated complexes (or pairwise PPIs) and hypotheses ready for feature extraction.
 
+    fr_nr: "all" or number of leading fractions to use (-a)
     mode:
       - "complex": default complex-level flow. If is_ppi is True, cluster the PPI with MCL to
         build a complex DB.
@@ -344,7 +431,7 @@ def runner(infile, db, is_ppi, hypothesis, mode):
     prot = prot.fillna(0)
     #padding preferred to 72. Need to pad to end until 72 so fractions are kept
     #the same number and avoid to distort profiles?
-    prot_notnorm = prot.apply(lambda row: center_row(row.values, stretch=(True, 72), smooth=False, resc=False), axis=1)
+    prot_notnorm = prot.apply(lambda row: center_row(row.values, fr_nr=fr_nr, stretch=(True, 72), smooth=False, resc=False), axis=1)
     # remove rows with NaN values
     prot_notnorm = prot_notnorm.dropna()
     prot_notnorm = prot_notnorm.apply(pd.Series)
@@ -352,7 +439,7 @@ def runner(infile, db, is_ppi, hypothesis, mode):
     
     
     # perform normalization
-    prot_norm = prot.apply(lambda row: center_row(row.values, stretch=(True, 72)), axis=1)
+    prot_norm = prot.apply(lambda row: center_row(row.values, fr_nr=fr_nr, stretch=(True, 72)), axis=1)
     prot_norm = prot_norm.dropna()
     prot_norm = prot_norm.apply(pd.Series)
     prot_norm.index.name = "protein_id"
@@ -361,11 +448,10 @@ def runner(infile, db, is_ppi, hypothesis, mode):
     prot_norm.to_csv(os.path.join(base, "transf_matrix.txt"), sep="\t", encoding="utf-8")
     
     label = "PPIs" if mode == "ppi" else "complexes"
-    
+
     #### reported complexes
-    ppi_filename = "ppi_db_pairs.txt" if mode == "ppi" else "ppi_db.txt"
-    ppi_path = io.resource_path(ppi_filename)
     if mode == "ppi":
+        ppi_path = generated_db_path(db, "pairs" if is_ppi == "True" else "flat")
         if not os.path.exists(ppi_path):
             if is_ppi == "True":
                 db_ppi = pd.read_csv(db, sep='\t')
@@ -380,13 +466,16 @@ def runner(infile, db, is_ppi, hypothesis, mode):
                 print('PPI mode selected, flattened complex database into pairwise interactions')
             db_ppi.to_csv(ppi_path, sep='\t', index=False)
         else:
-            print(f'Found existing pairwise DB at {ppi_path}, reusing')
+            print(f'Found pairwise DB generated from {db} at {ppi_path}, reusing')
         db = ppi_path
     elif is_ppi == "True":
+        ppi_path = generated_db_path(db, "mcl")
         if not os.path.exists(ppi_path):
             print('PPI network detected, performing network clustering')
             rec_mcl(db, out_path=ppi_path)
             print('Generated complex database from PPI network')
+        else:
+            print(f'Found complex DB clustered from {db} at {ppi_path}, reusing')
         db = ppi_path
     
     
@@ -402,6 +491,7 @@ def runner(infile, db, is_ppi, hypothesis, mode):
         return f"{row['complex_name']}_{row['complex_id']}"
 
     db['complex_id'] = db.apply(build_complex_id, axis=1)
+    db = db[db['subunits_gene_name'].apply(lambda x: len(str(x).split(';')) >= 2)]
     db['subunits_gene_name'] = db['subunits_gene_name'].apply(lambda x: [str.upper(y) for y in x.split(';')])
     db = db.explode('subunits_gene_name')
     db = db[['complex_id', 'subunits_gene_name']]
@@ -412,7 +502,9 @@ def runner(infile, db, is_ppi, hypothesis, mode):
 
     prot_norm = prot_norm.reset_index()
 
-    gn = set(prot_norm['gene_name'])
+    # a database subunit also matches its proteoforms (CDK8 -> CDK8_PF1, CDK8_PF2)
+    base_of = prot_norm['gene_name'].map(io.base_gene)
+    gn = set(base_of)
 
     if mode == "complex":
         ## only keep complexes with more than 30% completeness
@@ -430,7 +522,15 @@ def runner(infile, db, is_ppi, hypothesis, mode):
         db = db[db['subunits_gene_name'].isin(gn)]
         db['completeness'] = 1.0
     # db = db.rename(columns={'subunits_gene_name': 'gene_name'})
-    db_prot = pd.merge(db, prot_norm, right_on='gene_name', left_on='subunits_gene_name', how='inner').drop(columns=['gene_name'])
+    db_prot = pd.merge(
+        db, prot_norm.assign(base_gene=base_of),
+        right_on='base_gene', left_on='subunits_gene_name', how='inner',
+    )
+    # members are named as measured, i.e. with their proteoform label
+    db_prot['subunits_gene_name'] = db_prot['gene_name']
+    db_prot = db_prot.drop(columns=['gene_name', 'base_gene'])
+    # one version of the complex per proteoform of its subunits, each scored on its own
+    db_prot = expand_proteoform_variants(db_prot)
     if mode == "ppi":
         db_prot = flatten_mapped_complexes_to_pairs(db_prot)
     if is_ppi == 'True':
